@@ -1,0 +1,28 @@
+#!/bin/bash
+set -euo pipefail
+
+# Change this path to the directory containing your compose.yaml.
+cd /opt/your-compose-project
+
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    start)
+        exec /usr/bin/docker compose up -d
+        ;;
+    stop)
+        exec /usr/bin/docker compose stop
+        ;;
+    status)
+        running="$({ /usr/bin/docker compose ps --status running --services 2>/dev/null || true; } | sort)"
+        expected="$({ /usr/bin/docker compose config --services 2>/dev/null || true; } | sort)"
+        if [[ -n "$expected" && "$running" == "$expected" ]]; then
+            echo "running"
+            exit 0
+        fi
+        echo "stopped"
+        exit 3
+        ;;
+    *)
+        echo "Only start, stop, and status are allowed." >&2
+        exit 64
+        ;;
+esac
