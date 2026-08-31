@@ -9,6 +9,7 @@
 - 菜单栏立即检查、打开服务和查看日志
 - 连续两次失败后发送 macOS 系统通知，恢复时再次通知
 - 可选的远程 `start`、`stop`、`status` 控制
+- 可由托盘程序启动 SSH 隧道、断线自动重连并支持手动重连
 - 主动停止后暂停故障告警，重新启动后自动恢复监控
 - 使用 LaunchAgent 随 macOS 登录自动启动
 - `.env` 配置不会被 Git 跟踪
@@ -43,6 +44,18 @@ HEALTH_PORT=8080
 HEALTH_PATH=/health
 DASHBOARD_PATH=/
 
+# 可选：由托盘程序管理 SSH 隧道。
+TUNNEL_ENABLED=false
+TUNNEL_LOCAL_HOST=127.0.0.1
+TUNNEL_LOCAL_PORT=8080
+TUNNEL_REMOTE_HOST=127.0.0.1
+TUNNEL_REMOTE_PORT=8080
+TUNNEL_SSH_HOST=203.0.113.10
+TUNNEL_SSH_PORT=22
+TUNNEL_SSH_USER=root
+TUNNEL_KEY_PATH=~/.ssh/remote_model_health_check_tunnel
+TUNNEL_CONTROL_PATH=~/.ssh/remote_model_health_check_8080.sock
+
 # 远程启停是可选功能；不需要时将下面两项留空。
 REMOTE_SSH_HOST=203.0.113.10
 REMOTE_SSH_PORT=22
@@ -51,6 +64,16 @@ CONTROL_KEY_PATH=~/.ssh/remote_model_health_check
 ```
 
 如果服务通过 SSH 隧道访问，把 `HEALTH_HOST` 和 `HEALTH_PORT` 设置为隧道的本地监听地址；如果服务允许直接访问，也可以填写公网 IP/域名和实际端口。
+
+启用 `TUNNEL_ENABLED=true` 后，托盘程序会在启动时执行等价于下面的转发：
+
+```text
+TUNNEL_LOCAL_HOST:TUNNEL_LOCAL_PORT
+    → TUNNEL_SSH_HOST
+    → TUNNEL_REMOTE_HOST:TUNNEL_REMOTE_PORT
+```
+
+隧道进程意外退出时会在 5 秒后自动重启。菜单会显示隧道状态，并提供“重新连接 SSH 隧道”。固定的 `TUNNEL_CONTROL_PATH` 用于在托盘被系统强制重启后关闭遗留隧道并重新接管端口。此模式下无需再为隧道单独创建 LaunchAgent。
 
 程序按以下顺序查找配置：
 

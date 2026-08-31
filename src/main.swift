@@ -63,6 +63,16 @@ private struct MonitorConfig {
     let remoteSSHPort: Int
     let remoteSSHUser: String
     let controlKeyPath: String
+    let tunnelEnabled: Bool
+    let tunnelLocalHost: String
+    let tunnelLocalPort: Int
+    let tunnelRemoteHost: String
+    let tunnelRemotePort: Int
+    let tunnelSSHHost: String
+    let tunnelSSHPort: Int
+    let tunnelSSHUser: String
+    let tunnelKeyPath: String
+    let tunnelControlPath: String
 
     static func load() -> MonitorConfig {
         let env = DotEnv.load()
@@ -76,18 +86,49 @@ private struct MonitorConfig {
             let configured = value(key, default: defaultValue)
             return configured.hasPrefix("/") ? configured : "/" + configured
         }
+        func boolean(_ key: String, default defaultValue: Bool) -> Bool {
+            guard let configured = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                return defaultValue
+            }
+            switch configured {
+            case "1", "true", "yes", "on": return true
+            case "0", "false", "no", "off": return false
+            default: return defaultValue
+            }
+        }
+
+        let healthHost = value("HEALTH_HOST", default: "127.0.0.1")
+        let healthPort = Int(value("HEALTH_PORT", default: "8080")) ?? 8080
+        let remoteSSHHost = value("REMOTE_SSH_HOST", default: "")
+        let remoteSSHPort = Int(value("REMOTE_SSH_PORT", default: "22")) ?? 22
+        let remoteSSHUser = value("REMOTE_SSH_USER", default: "root")
+        let tunnelLocalHost = value("TUNNEL_LOCAL_HOST", default: healthHost)
+        let tunnelLocalPort = Int(value("TUNNEL_LOCAL_PORT", default: String(healthPort))) ?? healthPort
 
         return MonitorConfig(
             serviceName: value("SERVICE_NAME", default: "Remote Service"),
             healthScheme: value("HEALTH_SCHEME", default: "http"),
-            healthHost: value("HEALTH_HOST", default: "127.0.0.1"),
-            healthPort: Int(value("HEALTH_PORT", default: "8080")) ?? 8080,
+            healthHost: healthHost,
+            healthPort: healthPort,
             healthPath: path("HEALTH_PATH", default: "/health"),
             dashboardPath: path("DASHBOARD_PATH", default: "/"),
-            remoteSSHHost: value("REMOTE_SSH_HOST", default: ""),
-            remoteSSHPort: Int(value("REMOTE_SSH_PORT", default: "22")) ?? 22,
-            remoteSSHUser: value("REMOTE_SSH_USER", default: "root"),
-            controlKeyPath: DotEnv.expandHome(value("CONTROL_KEY_PATH", default: ""))
+            remoteSSHHost: remoteSSHHost,
+            remoteSSHPort: remoteSSHPort,
+            remoteSSHUser: remoteSSHUser,
+            controlKeyPath: DotEnv.expandHome(value("CONTROL_KEY_PATH", default: "")),
+            tunnelEnabled: boolean("TUNNEL_ENABLED", default: false),
+            tunnelLocalHost: tunnelLocalHost,
+            tunnelLocalPort: tunnelLocalPort,
+            tunnelRemoteHost: value("TUNNEL_REMOTE_HOST", default: "127.0.0.1"),
+            tunnelRemotePort: Int(value("TUNNEL_REMOTE_PORT", default: String(healthPort))) ?? healthPort,
+            tunnelSSHHost: value("TUNNEL_SSH_HOST", default: remoteSSHHost),
+            tunnelSSHPort: Int(value("TUNNEL_SSH_PORT", default: String(remoteSSHPort))) ?? remoteSSHPort,
+            tunnelSSHUser: value("TUNNEL_SSH_USER", default: remoteSSHUser),
+            tunnelKeyPath: DotEnv.expandHome(value("TUNNEL_KEY_PATH", default: "")),
+            tunnelControlPath: DotEnv.expandHome(value(
+                "TUNNEL_CONTROL_PATH",
+                default: "~/.ssh/remote_model_health_check_\(tunnelLocalPort).sock"
+            ))
         )
     }
 
@@ -109,6 +150,18 @@ private struct MonitorConfig {
 
     var remoteTarget: String {
         "\(remoteSSHUser)@\(remoteSSHHost)"
+    }
+
+    var managedTunnelIsConfigured: Bool {
+        tunnelEnabled && !tunnelSSHHost.isEmpty && !tunnelKeyPath.isEmpty
+    }
+
+    var tunnelTarget: String {
+        "\(tunnelSSHUser)@\(tunnelSSHHost)"
+    }
+
+    var tunnelForward: String {
+        "\(tunnelLocalHost):\(tunnelLocalPort):\(tunnelRemoteHost):\(tunnelRemotePort)"
     }
 
     private func makeURL(path: String) -> URL {
@@ -148,7 +201,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotifica
     private var intervalParentItem: NSMenuItem!
     private var startServiceMenuItem: NSMenuItem!
     private var stopServiceMenuItem: NSMenuItem!
+    private var tunnelStatusMenuItem: NSMenuItem!
+    private var reconnectTunnelMenuItem: NSMenuItem!
     private var timer: Timer?
+    private var tunnelProcess: Process?
+    private var tunnelOutputPipe: Pipe?
+    private var tunnelRestartWorkItem: DispatchWorkItem?
+    private var tunnelGeneration = 0
+    private var isTerminating = false
     private var isChecking = false
     private var isControlActionRunning = false
     private var isServiceIntentionallyStopped = false
@@ -164,6 +224,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotifica
         configureNotifications()
         loadPreferences()
         buildStatusMenu()
+        startManagedTunnelIfNeeded()
         scheduleChecks()
         log("监控程序启动，检查地址：\(config.healthDisplay)，检查间隔：\(formatInterval(currentInterval))")
         if config.remoteControlIsConfigured {
@@ -175,7 +236,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotifica
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isTerminating = true
         timer?.invalidate()
+        stopManagedTunnel()
         log("监控程序退出")
     }
 
@@ -254,6 +317,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotifica
 
         menu.addItem(.separator())
 
+        let tunnelTitle = config.tunnelEnabled ? "SSH 隧道：等待启动" : "SSH 隧道：未启用"
+        tunnelStatusMenuItem = NSMenuItem(title: tunnelTitle, action: nil, keyEquivalent: "")
+        tunnelStatusMenuItem.isEnabled = false
+        menu.addItem(tunnelStatusMenuItem)
+
+        reconnectTunnelMenuItem = NSMenuItem(title: "重新连接 SSH 隧道", action: #selector(reconnectManagedTunnel), keyEquivalent: "t")
+        reconnectTunnelMenuItem.target = self
+        reconnectTunnelMenuItem.isEnabled = config.managedTunnelIsConfigured
+        menu.addItem(reconnectTunnelMenuItem)
+
+        menu.addItem(.separator())
+
         startServiceMenuItem = NSMenuItem(title: "启动远程服务", action: #selector(startRemoteService), keyEquivalent: "s")
         startServiceMenuItem.target = self
         menu.addItem(startServiceMenuItem)
@@ -292,6 +367,172 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotifica
             menu.addItem(item)
         }
         return menu
+    }
+
+    private func startManagedTunnelIfNeeded() {
+        guard config.tunnelEnabled else {
+            tunnelStatusMenuItem?.title = "SSH 隧道：未启用"
+            return
+        }
+        guard config.managedTunnelIsConfigured else {
+            tunnelStatusMenuItem?.title = "SSH 隧道：配置不完整"
+            reconnectTunnelMenuItem?.isEnabled = false
+            log("SSH 隧道已启用，但缺少 TUNNEL_SSH_HOST 或 TUNNEL_KEY_PATH")
+            return
+        }
+        startManagedTunnel()
+    }
+
+    private func startManagedTunnel() {
+        guard !isTerminating, config.managedTunnelIsConfigured else { return }
+        guard tunnelProcess?.isRunning != true else { return }
+
+        tunnelRestartWorkItem?.cancel()
+        tunnelRestartWorkItem = nil
+        terminateStaleControlledTunnel()
+        tunnelGeneration += 1
+        let generation = tunnelGeneration
+
+        let process = Process()
+        let outputPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = [
+            "-NT",
+            "-i", config.tunnelKeyPath,
+            "-p", String(config.tunnelSSHPort),
+            "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "LogLevel=ERROR",
+            "-o", "ControlMaster=yes",
+            "-o", "ControlPath=\(config.tunnelControlPath)",
+            "-o", "ControlPersist=no",
+            "-L", config.tunnelForward,
+            config.tunnelTarget
+        ]
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+
+        outputPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty,
+                  let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !output.isEmpty else { return }
+            DispatchQueue.main.async {
+                self?.log("SSH 隧道：\(output)")
+            }
+        }
+
+        process.terminationHandler = { [weak self] endedProcess in
+            DispatchQueue.main.async {
+                self?.managedTunnelDidTerminate(endedProcess, generation: generation)
+            }
+        }
+
+        tunnelProcess = process
+        tunnelOutputPipe = outputPipe
+        tunnelStatusMenuItem?.title = "SSH 隧道：连接中…"
+        log("正在启动 SSH 隧道：\(config.tunnelForward) → \(config.tunnelTarget)")
+
+        do {
+            try process.run()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak process] in
+                guard let self, let process,
+                      generation == self.tunnelGeneration,
+                      process.isRunning else { return }
+                self.tunnelStatusMenuItem?.title = "SSH 隧道：运行中"
+                self.log("SSH 隧道已启动，PID \(process.processIdentifier)")
+                self.checkNow()
+            }
+        } catch {
+            tunnelProcess = nil
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            tunnelOutputPipe = nil
+            tunnelStatusMenuItem?.title = "SSH 隧道：启动失败"
+            log("SSH 隧道启动失败：\(error.localizedDescription)")
+            scheduleTunnelRestart(after: 5)
+        }
+    }
+
+    private func managedTunnelDidTerminate(_ process: Process, generation: Int) {
+        guard generation == tunnelGeneration else { return }
+        tunnelOutputPipe?.fileHandleForReading.readabilityHandler = nil
+        tunnelOutputPipe = nil
+        tunnelProcess = nil
+        try? FileManager.default.removeItem(atPath: config.tunnelControlPath)
+
+        guard !isTerminating else { return }
+        tunnelStatusMenuItem?.title = "SSH 隧道：已断开，等待重连"
+        log("SSH 隧道退出，状态码 \(process.terminationStatus)；5 秒后重连")
+        scheduleTunnelRestart(after: 5)
+    }
+
+    private func scheduleTunnelRestart(after delay: TimeInterval) {
+        guard !isTerminating, config.managedTunnelIsConfigured else { return }
+        tunnelRestartWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.startManagedTunnel()
+        }
+        tunnelRestartWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func terminateStaleControlledTunnel() {
+        let fileManager = FileManager.default
+        let controlURL = URL(fileURLWithPath: config.tunnelControlPath)
+        try? fileManager.createDirectory(
+            at: controlURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        guard fileManager.fileExists(atPath: config.tunnelControlPath) else { return }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = [
+            "-S", config.tunnelControlPath,
+            "-O", "exit",
+            "-p", String(config.tunnelSSHPort),
+            config.tunnelTarget
+        ]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus == 0 {
+                log("已关闭上一个托盘实例遗留的 SSH 隧道")
+            }
+        } catch {
+            log("清理遗留 SSH 隧道失败：\(error.localizedDescription)")
+        }
+        try? fileManager.removeItem(atPath: config.tunnelControlPath)
+    }
+
+    private func stopManagedTunnel() {
+        tunnelRestartWorkItem?.cancel()
+        tunnelRestartWorkItem = nil
+        tunnelGeneration += 1
+        tunnelOutputPipe?.fileHandleForReading.readabilityHandler = nil
+        tunnelOutputPipe = nil
+
+        let process = tunnelProcess
+        tunnelProcess = nil
+        if process?.isRunning == true {
+            process?.terminate()
+        }
+    }
+
+    @objc private func reconnectManagedTunnel() {
+        guard config.managedTunnelIsConfigured else { return }
+        log("用户请求重新连接 SSH 隧道")
+        tunnelStatusMenuItem?.title = "SSH 隧道：正在重连…"
+        stopManagedTunnel()
+        scheduleTunnelRestart(after: 0.5)
     }
 
     private func scheduleChecks() {
